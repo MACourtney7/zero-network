@@ -47,17 +47,34 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             };
             let namespace = ctx.durable_object(DEAD_DROP_BINDING)?;
             let stub = namespace.id_from_name(do_id)?.get_stub()?;
-            let resp = match stub.fetch_with_request(req).await {
+            let mut resp = match stub.fetch_with_request(req).await {
                 Ok(r) => r,
                 Err(e) => {
                     let err_resp = Response::error(format!("Durable Object error: {e}"), 500)?;
                     return with_cors(err_resp);
                 }
             };
+            // Never mutate headers on WebSocket 101 Switching Protocols
             if resp.status_code() == 101 {
                 return Ok(resp);
             }
-            with_cors(resp)
+
+            // Rebuild a fresh Response before applying CORS headers: mutating headers on a
+            // DO-returned Response throws an immutable-headers error in Cloudflare Workers,
+            // which would turn 401/426/400 into 500.
+            let status = resp.status_code();
+            let body_text = resp.text().await.unwrap_or_default();
+            let fresh_resp = if (200..300).contains(&status) {
+                let mut r = Response::ok(body_text)?;
+                if status != 200 {
+                    r = r.with_status(status);
+                }
+                r
+            } else {
+                Response::error(body_text, status)?
+            };
+
+            with_cors(fresh_resp)
         })
         .post_async("/stage/:do_id", |req, ctx| async move {
             let do_id = match ctx.param("do_id") {

@@ -1180,6 +1180,123 @@ fn test_dead_drop_pass2_selects_unstaged_socket_over_staged_different() {
 }
 
 #[test]
+fn test_direct_host_flow_adopts_and_enforces_client_secret() {
+    // Simulates the `zero_chat` flow: no `/match` call, so `expected` is `None` on the
+    // first `/host` upgrade. The DO adopts the authenticated client secret and persists it.
+    let client_secret = [0x7Au8; 32];
+    let client_hex = hex::encode(client_secret);
+    let other_secret = [0x8Bu8; 32];
+    let other_hex = hex::encode(other_secret);
+
+    // 1. Initial upgrade with `expected = None` and valid 32-byte client secret succeeds (101).
+    let mut socket = MockHostSocket::new();
+    let res = process_host_query_upgrade(
+        Some("websocket"),
+        &format!("/host/room-direct?secret={client_hex}"),
+        None,
+        &mut socket,
+    )
+    .expect("initial direct /host upgrade should succeed");
+    assert_eq!(res.status, 101);
+    assert!(socket.hibernating);
+    assert_eq!(
+        socket.recover_host_secret().unwrap(),
+        Some(HostAttachment::new(client_secret))
+    );
+
+    // 2. Subsequent upgrade against the adopted `Some(room_secret)` succeeds with the
+    //    matching secret.
+    let mut socket_reconnect = MockHostSocket::new();
+    let res_reconnect = process_host_query_upgrade(
+        Some("websocket"),
+        &format!("/host/room-direct?secret={client_hex}"),
+        Some(&client_secret),
+        &mut socket_reconnect,
+    )
+    .expect("reconnect with matching adopted secret should succeed");
+    assert_eq!(res_reconnect.status, 101);
+    assert!(socket_reconnect.hibernating);
+
+    // 3. Subsequent upgrade with a different secret returns 401 Unauthorized.
+    let mut socket_mismatch = MockHostSocket::new();
+    let err = process_host_query_upgrade(
+        Some("websocket"),
+        &format!("/host/room-direct?secret={other_hex}"),
+        Some(&client_secret),
+        &mut socket_mismatch,
+    )
+    .expect_err("mismatched secret against adopted room secret must fail");
+    assert_eq!(err, NetworkError::Unauthorized);
+    assert_eq!(err.status_code(), 401);
+    assert!(!socket_mismatch.hibernating);
+
+    // 4. `process_dead_drop` succeeds against the adopted socket with a valid HMAC token.
+    let invite_uuid = "direct-flow-invite-001";
+    let token = compute_invite_token(&client_secret, invite_uuid)
+        .expect("compute token")
+        .hmac_hex;
+    let payload = sample_drop_payload(invite_uuid, &token);
+    let body_bytes = to_json_bytes(&payload).expect("serialize DropPayload");
+
+    let mut sockets = vec![socket];
+    let mut room_state = EphemeralRoomState::new();
+    room_state.set_room_secret(client_secret);
+
+    let drop_res = process_dead_drop(
+        invite_uuid,
+        None,
+        &body_bytes,
+        &mut room_state,
+        &mut sockets,
+    )
+    .expect("dead drop against adopted socket should succeed");
+    assert_eq!(drop_res.status, 200);
+    assert_eq!(sockets[0].sent_messages.len(), 1);
+    let received: DropPayload = from_json_str(&sockets[0].sent_messages[0]).unwrap();
+    assert_eq!(received, payload);
+}
+
+#[test]
+fn test_match_initialized_flow_enforces_do_room_secret() {
+    // Simulates the `virtual_dog_walker` flow: `/match` already initialized the DO room
+    // secret, so `GET /host` must reject any mismatched client secret with 401 and accept
+    // the DO room secret with 101.
+    let do_room_secret = [0x55u8; 32];
+    let do_room_hex = hex::encode(do_room_secret);
+    let client_secret = [0x99u8; 32];
+    let client_hex = hex::encode(client_secret);
+
+    // 1. Mismatched client secret -> 401 Unauthorized.
+    let mut socket_mismatch = MockHostSocket::new();
+    let err = process_host_query_upgrade(
+        Some("websocket"),
+        &format!("/host/room-match?secret={client_hex}"),
+        Some(&do_room_secret),
+        &mut socket_mismatch,
+    )
+    .expect_err("mismatched client secret must be rejected");
+    assert_eq!(err, NetworkError::Unauthorized);
+    assert_eq!(err.status_code(), 401);
+    assert!(!socket_mismatch.hibernating);
+
+    // 2. Matching DO room secret -> 101 Switching Protocols.
+    let mut socket_match = MockHostSocket::new();
+    let res = process_host_query_upgrade(
+        Some("websocket"),
+        &format!("/host/room-match?secret={do_room_hex}"),
+        Some(&do_room_secret),
+        &mut socket_match,
+    )
+    .expect("matching DO room secret should succeed");
+    assert_eq!(res.status, 101);
+    assert!(socket_match.hibernating);
+    assert_eq!(
+        socket_match.recover_host_secret().unwrap(),
+        Some(HostAttachment::new(do_room_secret))
+    );
+}
+
+#[test]
 fn test_universal_cors_headers_and_options_preflight() {
     // 1. Target-independent preflight OPTIONS response returns 204 with universal CORS headers
     let preflight = HttpResponse::cors_preflight();

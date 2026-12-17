@@ -351,18 +351,30 @@ impl DurableObject for DeadDropRoom {
 
         match (req.method(), segments.as_slice()) {
             (Method::Get, ["host", _do_id]) => {
-                // The DO is the authority on the room secret. Load (or lazily initialize)
-                // it from storage so subsequent /host calls must present the DO-issued token.
-                // NOTE: no RefCell borrow is held across the `.await` below.
-                let expected = match crate::handlers::load_or_init_room_secret(&self.state).await {
-                    Ok(secret) => {
-                        self.ephemeral.borrow_mut().set_room_secret(secret);
-                        Some(secret)
-                    }
-                    Err(_) => self.ephemeral.borrow().room_secret().copied(),
-                };
+                // `ensure_state_restored()` at the top of `fetch` already restored any
+                // persisted `ROOM_SECRET_STORAGE_KEY` into `self.ephemeral` / `self.election`.
+                // Do NOT call `load_or_init_room_secret` here: brand-new `zero_chat` rooms
+                // never call `/match/:do_id` and instead supply their own 32-byte host secret.
+                let expected = self.ephemeral.borrow().room_secret().copied();
                 let resp =
                     handle_do_host_upgrade_with_secret(&req, &self.state, expected.as_ref())?;
+
+                // First successful upgrade on a room with no room secret yet: adopt the
+                // authenticated client secret as the room secret and persist it so future
+                // `/host` reconnects (even after DO eviction/cold start) keep enforcing it.
+                if resp.status_code() == 101 && expected.is_none() {
+                    if let Some(sec_str) = crate::auth::extract_secret_from_request(&req) {
+                        if let Ok(parsed) = crate::auth::authenticate_host(Some(&sec_str), None) {
+                            self.ephemeral.borrow_mut().set_room_secret(parsed);
+                            self.election.borrow_mut().room_secret = Some(parsed);
+                            self.state
+                                .storage()
+                                .put(ROOM_SECRET_STORAGE_KEY, hex::encode(parsed))
+                                .await?;
+                        }
+                    }
+                }
+
                 with_cors(resp)
             }
             (Method::Post, ["stage", _do_id]) => {
