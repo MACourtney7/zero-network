@@ -63,16 +63,28 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             // DO-returned Response throws an immutable-headers error in Cloudflare Workers,
             // which would turn 401/426/400 into 500.
             let status = resp.status_code();
-            let body_text = resp.text().await.unwrap_or_default();
-            let fresh_resp = if (200..300).contains(&status) {
-                let mut r = Response::ok(body_text)?;
-                if status != 200 {
-                    r = r.with_status(status);
-                }
-                r
+            let original_headers: Vec<(String, String)> = resp
+                .headers()
+                .into_iter()
+                .filter(|(k, _)| !k.to_ascii_lowercase().starts_with("access-control-"))
+                .collect();
+            let mut fresh_resp = if status == 204 {
+                Response::empty()?.with_status(204)
             } else {
-                Response::error(body_text, status)?
+                let body_text = resp.text().await.unwrap_or_default();
+                if (200..300).contains(&status) {
+                    let mut r = Response::ok(body_text)?;
+                    if status != 200 {
+                        r = r.with_status(status);
+                    }
+                    r
+                } else {
+                    Response::error(body_text, status)?
+                }
             };
+            for (k, v) in original_headers {
+                fresh_resp.headers_mut().set(&k, &v)?;
+            }
 
             with_cors(fresh_resp)
         })
